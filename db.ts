@@ -76,6 +76,33 @@ export async function prepare(pg: Pg): Promise<void> {
       ended_at timestamptz
     )`)
     await client.query('create index if not exists runs_started on memory.runs (started_at desc)')
+    // Spaces (0.2.0): a note is this server's own (local) or the copy of a note of another server, kept under that
+    // server's name with the id it has there. A topic belongs to a space too: two servers may use one slug.
+    await client.query("alter table memory.notes add column if not exists space text not null default 'local'")
+    await client.query('alter table memory.notes add column if not exists remote_id bigint')
+    await client.query('alter table memory.notes add column if not exists remote_superseded_by bigint')
+    await client.query(
+      'create unique index if not exists notes_remote on memory.notes (space, remote_id) where remote_id is not null',
+    )
+    await client.query("alter table memory.topics add column if not exists space text not null default 'local'")
+    await client.query(`do $$ begin
+      if exists (select 1 from pg_constraint where conname = 'topics_pkey' and conrelid = 'memory.topics'::regclass
+                   and array_length(conkey, 1) = 1) then
+        alter table memory.topics drop constraint topics_pkey;
+        alter table memory.topics add primary key (space, slug);
+      end if;
+    end $$`)
+    // A server of 0.1.x still running on this database inserts topics by slug alone; the index that let it was put
+    // back by hand on 2026-12-12 and goes with the first start of this version.
+    await client.query('drop index if exists memory.topics_slug_compat')
+    // How far each other server has been copied: the time and id of the last note taken.
+    await client.query(`create table if not exists memory.remotes (
+      name text primary key,
+      cursor_at timestamptz,
+      cursor_id bigint not null default 0,
+      synced_at timestamptz,
+      error text
+    )`)
   })
 }
 
@@ -86,8 +113,12 @@ export interface Source {
   at: string | null
 }
 
+export const LOCAL = 'local'
+
 export interface Note {
   id: number
+  // local: this server's own; else the name of the server it was copied from.
+  space: string
   kind: string
   title: string
   text: string
@@ -105,6 +136,7 @@ export interface Note {
 
 interface NoteRow {
   id: string
+  space: string
   kind: string
   title: string
   text: string
@@ -120,7 +152,7 @@ interface NoteRow {
   sources: { source: string; ref: string; session: string | null; at: string | null }[] | null
 }
 
-const NOTE_COLUMNS = `n.id, n.kind, n.title, n.text, n.topic, n.project, n.importance, n.at, n.origin, n.run,
+const NOTE_COLUMNS = `n.id, n.space, n.kind, n.title, n.text, n.topic, n.project, n.importance, n.at, n.origin, n.run,
   n.superseded_by, n.created_at, n.updated_at,
   (select json_agg(json_build_object('source', s.source, 'ref', s.ref, 'session', s.session, 'at', s.at)
      order by s.at nulls last, s.ref)
@@ -128,6 +160,7 @@ const NOTE_COLUMNS = `n.id, n.kind, n.title, n.text, n.topic, n.project, n.impor
 
 const toNote = (row: NoteRow): Note => ({
   id: Number(row.id),
+  space: row.space,
   kind: row.kind,
   title: row.title,
   text: row.text,
@@ -165,8 +198,8 @@ export async function addNote(pg: Pg, note: NewNote): Promise<Note> {
   const id = await pg.transact(async (client) => {
     if (note.topic !== null)
       await client.query(
-        `insert into memory.topics (slug, title) values ($1, $2)
-         on conflict (slug) do update set updated_at = now()`,
+        `insert into memory.topics (space, slug, title) values ('local', $1, $2)
+         on conflict (space, slug) do update set updated_at = now()`,
         [note.topic, note.topicTitle ?? note.topic],
       )
     const { rows } = await client.query<{ id: string }>(
@@ -196,7 +229,8 @@ export async function addNote(pg: Pg, note: NewNote): Promise<Note> {
       )
     if (note.supersedes.length > 0)
       await client.query(
-        'update memory.notes set superseded_by = $1, updated_at = now() where id = any($2::bigint[]) and id <> $1',
+        `update memory.notes set superseded_by = $1, updated_at = now()
+         where id = any($2::bigint[]) and id <> $1 and space = 'local'`,
         [row.id, note.supersedes],
       )
     return Number(row.id)
@@ -235,7 +269,9 @@ export async function addSources(pg: Pg, id: number, sources: Source[]): Promise
 
 export async function deleteNote(pg: Pg, id: number): Promise<boolean> {
   return pg.transact(async (client) => {
-    await client.query('update memory.notes set superseded_by = null where superseded_by = $1', [id])
+    await client.query('update memory.notes set superseded_by = null, updated_at = now() where superseded_by = $1', [
+      id,
+    ])
     const { rowCount } = await client.query('delete from memory.notes where id = $1', [id])
     return (rowCount ?? 0) > 0
   })
@@ -245,6 +281,8 @@ export interface Filter {
   topic?: string | undefined
   project?: string | undefined
   kind?: string | undefined
+  // local, or the name of another server whose notes were copied; absent: every space.
+  space?: string | undefined
   // Notes a newer one replaced are left out unless this is true.
   superseded?: boolean | undefined
 }
@@ -258,6 +296,7 @@ function where(filter: Filter, values: unknown[]): string {
   if (filter.topic !== undefined) add('n.topic = ?', filter.topic)
   if (filter.project !== undefined) add('n.project = ?', filter.project)
   if (filter.kind !== undefined) add('n.kind = ?', filter.kind)
+  if (filter.space !== undefined) add('n.space = ?', filter.space)
   if (filter.superseded !== true) parts.push('n.superseded_by is null')
   return parts.length === 0 ? 'true' : parts.join(' and ')
 }
@@ -334,6 +373,7 @@ export async function setEmbedding(pg: Pg, id: number, embedding: number[], mode
 export const wordsOf = (note: { title: string; text: string }): string => `${note.title}\n${note.text}`
 
 export interface Topic {
+  space: string
   slug: string
   title: string
   summary: string
@@ -341,38 +381,45 @@ export interface Topic {
   updatedAt: string
 }
 
-export async function topics(pg: Pg, limit = 1000): Promise<Topic[]> {
-  const { rows } = await pg.query<{ slug: string; title: string; summary: string; notes: string; updated_at: Date }>(
-    `select t.slug, t.title, t.summary, t.updated_at,
-       (select count(*) from memory.notes n where n.topic = t.slug and n.superseded_by is null) as notes
-     from memory.topics t order by t.updated_at desc limit $1`,
-    [limit],
-  )
-  return rows.map((row) => ({
-    slug: row.slug,
-    title: row.title,
-    summary: row.summary,
-    notes: Number(row.notes),
-    updatedAt: row.updated_at.toISOString(),
-  }))
+interface TopicRow {
+  space: string
+  slug: string
+  title: string
+  summary: string
+  notes: string
+  updated_at: Date
 }
 
-export async function topic(pg: Pg, slug: string): Promise<Topic | null> {
-  const { rows } = await pg.query<{ slug: string; title: string; summary: string; notes: string; updated_at: Date }>(
-    `select t.slug, t.title, t.summary, t.updated_at,
-       (select count(*) from memory.notes n where n.topic = t.slug and n.superseded_by is null) as notes
-     from memory.topics t where t.slug = $1`,
-    [slug],
+const TOPIC_COLUMNS = `t.space, t.slug, t.title, t.summary, t.updated_at,
+  (select count(*) from memory.notes n
+   where n.topic = t.slug and n.space = t.space and n.superseded_by is null) as notes`
+
+const toTopic = (row: TopicRow): Topic => ({
+  space: row.space,
+  slug: row.slug,
+  title: row.title,
+  summary: row.summary,
+  notes: Number(row.notes),
+  updatedAt: row.updated_at.toISOString(),
+})
+
+/** The topics, the latest changed first; of one space when it is named. */
+export async function topics(pg: Pg, options: { space?: string | undefined; limit?: number } = {}): Promise<Topic[]> {
+  const { rows } = await pg.query<TopicRow>(
+    `select ${TOPIC_COLUMNS} from memory.topics t
+     where ($1::text is null or t.space = $1) order by t.updated_at desc limit $2`,
+    [options.space ?? null, options.limit ?? 1000],
+  )
+  return rows.map(toTopic)
+}
+
+export async function topic(pg: Pg, slug: string, space: string): Promise<Topic | null> {
+  const { rows } = await pg.query<TopicRow>(
+    `select ${TOPIC_COLUMNS} from memory.topics t where t.slug = $1 and t.space = $2`,
+    [slug, space],
   )
   const [row] = rows
-  if (row === undefined) return null
-  return {
-    slug: row.slug,
-    title: row.title,
-    summary: row.summary,
-    notes: Number(row.notes),
-    updatedAt: row.updated_at.toISOString(),
-  }
+  return row === undefined ? null : toTopic(row)
 }
 
 /** How far a journal session has been digested. */
@@ -524,12 +571,212 @@ export async function runsSince(pg: Pg, since: string): Promise<number> {
   return Number(rows[0]?.count ?? 0)
 }
 
+/** The notes this server copied from another, by that server's name: how many, and how many of them hold. */
+export async function spaceCounts(pg: Pg): Promise<Map<string, { notes: number; superseded: number }>> {
+  const { rows } = await pg.query<{ space: string; notes: string; superseded: string }>(
+    `select space, count(*) filter (where superseded_by is null) as notes,
+            count(*) filter (where superseded_by is not null) as superseded
+     from memory.notes group by space`,
+  )
+  return new Map(rows.map((row) => [row.space, { notes: Number(row.notes), superseded: Number(row.superseded) }]))
+}
+
+/** This server's own notes and topics. */
 export async function counts(pg: Pg): Promise<{ notes: number; superseded: number; topics: number }> {
   const { rows } = await pg.query<{ notes: string; superseded: string; topics: string }>(
-    `select (select count(*) from memory.notes where superseded_by is null) as notes,
-            (select count(*) from memory.notes where superseded_by is not null) as superseded,
-            (select count(*) from memory.topics) as topics`,
+    `select (select count(*) from memory.notes where superseded_by is null and space = 'local') as notes,
+            (select count(*) from memory.notes where superseded_by is not null and space = 'local') as superseded,
+            (select count(*) from memory.topics where space = 'local') as topics`,
   )
   const [row] = rows
   return { notes: Number(row?.notes ?? 0), superseded: Number(row?.superseded ?? 0), topics: Number(row?.topics ?? 0) }
+}
+
+/** A note as one server gives it to another that copies it. */
+export interface Exported {
+  id: number
+  kind: string
+  title: string
+  text: string
+  topic: string | null
+  topicTitle: string | null
+  project: string | null
+  importance: number
+  at: string
+  origin: string
+  supersededBy: number | null
+  updatedAt: string
+  sources: Source[]
+}
+
+interface ExportedRow extends NoteRow {
+  topic_title: string | null
+  cursor_at: string
+}
+
+/**
+ * This server's own notes changed after a point, the oldest change first: what another server asks for to keep its
+ * copy. The point is a time (to the millisecond, as the answer says it) and the id of the last note taken at it.
+ */
+export async function exportNotes(
+  pg: Pg,
+  after: { at: string | null; id: number },
+  limit: number,
+): Promise<Exported[]> {
+  const { rows } = await pg.query<ExportedRow>(
+    `select ${NOTE_COLUMNS},
+       (select t.title from memory.topics t where t.space = n.space and t.slug = n.topic) as topic_title,
+       to_char(date_trunc('milliseconds', n.updated_at) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as cursor_at
+     from memory.notes n
+     where n.space = 'local'
+       and ($1::timestamptz is null or (date_trunc('milliseconds', n.updated_at), n.id) > ($1::timestamptz, $2::bigint))
+     order by date_trunc('milliseconds', n.updated_at), n.id limit $3`,
+    [after.at, after.id, limit],
+  )
+  return rows.map((row) => {
+    const note = toNote(row)
+    return {
+      id: note.id,
+      kind: note.kind,
+      title: note.title,
+      text: note.text,
+      topic: note.topic,
+      topicTitle: row.topic_title,
+      project: note.project,
+      importance: note.importance,
+      at: note.at,
+      origin: note.origin,
+      supersededBy: note.supersededBy,
+      updatedAt: row.cursor_at,
+      sources: note.sources,
+    }
+  })
+}
+
+/** The ids of every note of this server's own: what a copy checks its notes against, to drop the deleted. */
+export async function exportIds(pg: Pg): Promise<number[]> {
+  const { rows } = await pg.query<{ id: string }>("select id from memory.notes where space = 'local' order by id")
+  return rows.map((row) => Number(row.id))
+}
+
+/** Keeps notes copied from another server under its name: new ones added, changed ones replaced by their id there.
+ * A note whose words changed loses its embedding, to be made again. */
+export async function importNotes(pg: Pg, space: string, notes: Exported[]): Promise<void> {
+  if (notes.length === 0) return
+  await pg.transact(async (client) => {
+    for (const note of notes) {
+      if (note.topic !== null)
+        await client.query(
+          `insert into memory.topics (space, slug, title) values ($1, $2, $3)
+           on conflict (space, slug) do update set title = excluded.title, updated_at = now()`,
+          [space, note.topic, note.topicTitle ?? note.topic],
+        )
+      const { rows } = await client.query<{ id: string }>(
+        `insert into memory.notes (space, remote_id, remote_superseded_by, kind, title, text, topic, project,
+                                   importance, at, origin)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         on conflict (space, remote_id) where remote_id is not null do update set
+           remote_superseded_by = excluded.remote_superseded_by, kind = excluded.kind, topic = excluded.topic,
+           project = excluded.project, importance = excluded.importance, at = excluded.at, origin = excluded.origin,
+           embedding = case when memory.notes.title = excluded.title and memory.notes.text = excluded.text
+                            then memory.notes.embedding end,
+           embedding_model = case when memory.notes.title = excluded.title and memory.notes.text = excluded.text
+                                  then memory.notes.embedding_model end,
+           title = excluded.title, text = excluded.text, updated_at = now()
+         returning id`,
+        [
+          space,
+          note.id,
+          note.supersededBy,
+          note.kind,
+          note.title,
+          note.text,
+          note.topic,
+          note.project,
+          note.importance,
+          note.at,
+          note.origin,
+        ],
+      )
+      const [row] = rows
+      if (row === undefined) throw new Error('the insert returned no row')
+      await client.query('delete from memory.note_sources where note = $1', [row.id])
+      for (const s of note.sources)
+        await client.query(
+          `insert into memory.note_sources (note, source, ref, session, at) values ($1, $2, $3, $4, $5)
+           on conflict do nothing`,
+          [row.id, s.source, s.ref, s.session, s.at],
+        )
+    }
+  })
+}
+
+/** After a copy: which copied note replaced which, by their ids here; and the copies of notes deleted there go. */
+export async function settleSpace(pg: Pg, space: string, ids: number[]): Promise<number> {
+  return pg.transact(async (client) => {
+    const gone = await client.query(
+      'delete from memory.notes where space = $1 and remote_id is not null and not (remote_id = any($2::bigint[]))',
+      [space, ids],
+    )
+    await client.query(
+      `update memory.notes n set superseded_by = (
+         select m.id from memory.notes m where m.space = n.space and m.remote_id = n.remote_superseded_by)
+       where n.space = $1 and n.remote_id is not null`,
+      [space],
+    )
+    // A topic none of the space's notes names any more.
+    await client.query(
+      `delete from memory.topics t where t.space = $1
+         and not exists (select 1 from memory.notes n where n.space = t.space and n.topic = t.slug)`,
+      [space],
+    )
+    return gone.rowCount ?? 0
+  })
+}
+
+/** How far another server has been copied, and how the last copy went. */
+export interface RemoteState {
+  name: string
+  cursorAt: string | null
+  cursorId: number
+  syncedAt: string | null
+  error: string | null
+}
+
+export async function remoteStates(pg: Pg): Promise<Map<string, RemoteState>> {
+  const { rows } = await pg.query<{
+    name: string
+    cursor_at: string | null
+    cursor_id: string
+    synced_at: Date | null
+    error: string | null
+  }>(
+    `select name, to_char(cursor_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as cursor_at, cursor_id,
+            synced_at, error from memory.remotes`,
+  )
+  return new Map(
+    rows.map((row) => [
+      row.name,
+      {
+        name: row.name,
+        cursorAt: row.cursor_at,
+        cursorId: Number(row.cursor_id),
+        syncedAt: row.synced_at === null ? null : row.synced_at.toISOString(),
+        error: row.error,
+      },
+    ]),
+  )
+}
+
+export async function putRemote(
+  pg: Pg,
+  state: { name: string; cursorAt: string | null; cursorId: number; error: string | null; synced: boolean },
+): Promise<void> {
+  await pg.query(
+    `insert into memory.remotes (name, cursor_at, cursor_id, synced_at, error)
+     values ($1, $2, $3, case when $5 then now() end, $4)
+     on conflict (name) do update set cursor_at = excluded.cursor_at, cursor_id = excluded.cursor_id,
+       synced_at = coalesce(excluded.synced_at, memory.remotes.synced_at), error = excluded.error`,
+    [state.name, state.cursorAt, state.cursorId, state.error, state.synced],
+  )
 }

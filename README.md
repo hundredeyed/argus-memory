@@ -1,14 +1,15 @@
 # argus-memory
 
 The `memory` module of [Argus](https://github.com/hundredeyed/argus), a tiny server for AI, built like vim. Version
-0.1.2; it works with Argus ^0.2.1, needs Postgres and the modules `journal` ^0.2.2 and `agents` ^0.3.3.
+0.2.0; it works with Argus ^0.2.1, needs Postgres and the modules `journal` ^0.2.2 and `agents` ^0.3.3.
 
 The memory of what was discussed with agents. The journal keeps every prompt and answer; this module keeps what they
 come to: notes that stand alone (a decision, a fact, how something is done, a problem and its fix, a preference, a
 plan), under topics, each with the journal entries it came from. An agent of the operator's own subscription, started
 in a role of the `agents` module, reads the journal a stretch at a time and writes the notes through the module's
 routes. A note is found by meaning (embeddings from OpenRouter, of the notes only) and by its words
-(`GET /api/memory/search`), and any agent given the right may search.
+(`GET /api/memory/search`), and any agent given the right may search. A server can also keep a read-only copy of other servers' memories
+(`remotes`), each in a space of its name, so that one search covers them all.
 
 ## Install
 

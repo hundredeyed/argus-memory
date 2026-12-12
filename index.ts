@@ -15,19 +15,27 @@ import {
   deleteNote,
   embeddings,
   endRun,
+  exportIds,
+  exportNotes,
   failStaleRuns,
   getNote,
   getRun,
+  importNotes,
   KINDS,
   listNotes,
+  LOCAL,
   notesByIds,
   prepare,
+  putRemote,
   putSession,
   recentRuns,
+  remoteStates,
   runsSince,
   searchText,
   sessionStates,
   setEmbedding,
+  settleSpace,
+  spaceCounts,
   topic,
   topics,
   unembedded,
@@ -39,6 +47,8 @@ import type { DigestReport, JournalEntry } from './digest.ts'
 import { cosine, embedder, embeddingName } from './embed.ts'
 import type { Embedder } from './embed.ts'
 import { rank } from './rank.ts'
+import { sshRemote } from './remote.ts'
+import { pull } from './sync.ts'
 
 // What the digesting agent is called: one at a time, the server dreaming over its day.
 const AGENT_NAME = 'Dreaming'
@@ -46,6 +56,7 @@ const AGENT_NAME = 'Dreaming'
 // was raised far: then a new agent takes over.
 const RUNS_PER_AGENT = 20
 
+const SPACE = '^[a-z][a-z0-9-]{0,31}$'
 const SLUG = '^[a-z0-9][a-z0-9-]{0,63}$'
 
 export const settings = Type.Object(
@@ -152,6 +163,43 @@ export const settings = Type.Object(
       description: 'A note less alike to the query than this is not found by meaning.',
       examples: [0.3],
     }),
+    remotes: Type.Array(
+      Type.Object(
+        {
+          name: Type.String({
+            pattern: SPACE,
+            description: "What the other server's notes are kept under here: the space's name. Not local.",
+          }),
+          ssh: Type.String({
+            pattern: '^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?$',
+            maxLength: 200,
+            description:
+              "How this server's user reaches the other server's machine with ssh, without a password: user@host, or a host of the ssh config.",
+          }),
+          url: Type.String({
+            pattern: '^https?://[A-Za-z0-9.:-]+$',
+            maxLength: 200,
+            default: 'http://127.0.0.1:7700',
+            description: 'Where the other server listens on its own machine.',
+          }),
+        },
+        { additionalProperties: false },
+      ),
+      {
+        maxItems: 10,
+        default: [],
+        description:
+          "Other Argus servers whose memory is copied here, each into a space of its name: their notes are then found by this server's searches, read-only. The other server is asked over ssh, on its own machine, with its own token.",
+        examples: [[{ name: 'work', ssh: 'root@10.0.0.5' }]],
+      },
+    ),
+    syncMinutes: Type.Integer({
+      minimum: 1,
+      maximum: 1440,
+      default: 10,
+      description: 'How often the notes of the remotes are copied.',
+      examples: [60],
+    }),
   },
   { additionalProperties: false },
 )
@@ -176,6 +224,7 @@ const SourceSchema = Type.Object({
 
 const noteExample = {
   id: 12,
+  space: 'local',
   kind: 'decision',
   title: 'The server restarts in place with execve',
   text: 'The Argus server restarts itself by replacing its process with process.execve, so the pid stays and systemd, argus start and a terminal all keep their server. Exiting and letting a supervisor restart it was rejected: the core would have to know its supervisor.',
@@ -191,9 +240,14 @@ const noteExample = {
   sources: [{ source: 'journal', ref: '2811', session: 'a1b2c3d4', at: '2026-12-10T14:02:11.000Z' }],
 }
 
+const SpaceSchema = Type.String({
+  description: "local: this server's own; else the name of the server it was copied from (a remote of the settings).",
+})
+
 const NoteSchema = Type.Object(
   {
     id: Type.Integer(),
+    space: SpaceSchema,
     kind: Type.String(),
     title: Type.String({ description: 'The point, as a short statement.' }),
     text: Type.String({ description: 'The note itself: it stands alone, without the conversation it came from.' }),
@@ -231,6 +285,12 @@ const SearchQuery = Type.Object(
       description: 'What to look for, in any words and either language.',
     }),
     topic: Type.Optional(Type.String({ pattern: SLUG })),
+    space: Type.Optional(
+      Type.String({
+        pattern: SPACE,
+        description: 'Only notes of this space (local, or a remote); absent: all of them.',
+      }),
+    ),
     project: Type.Optional(Type.String({ minLength: 1, maxLength: 200, description: 'Only notes of this project.' })),
     prefer: Type.Optional(
       Type.String({
@@ -294,6 +354,7 @@ const SimilarSchema = Type.Array(Type.Object({ id: Type.Integer(), title: Type.S
 
 const TopicSchema = Type.Object(
   {
+    space: SpaceSchema,
     slug: Type.String(),
     title: Type.String(),
     summary: Type.String({ description: 'What the topic comes to; empty until one is written.' }),
@@ -324,6 +385,7 @@ const runExample = {
 }
 
 const topicExample = {
+  space: 'local',
   slug: 'usage-module',
   title: 'The usage module',
   summary: '',
@@ -521,6 +583,7 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
     const limit = options.limit ?? 8
     const filter: Filter = {
       topic: options.topic,
+      space: options.space,
       project: options.project,
       kind: options.kind,
       superseded: options.superseded,
@@ -640,10 +703,73 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
     first.unref()
   }
   void embedPending()
+
+  // The other servers' notes, copied into spaces of their names. One copy of a remote at a time.
+  const copying = new Map<string, Promise<void>>()
+  const copy = (remote: Settings['remotes'][number]): Promise<void> => {
+    const going = copying.get(remote.name)
+    if (going !== undefined) return going
+    const next = (async () => {
+      let cursor = { at: null as string | null, id: 0 }
+      try {
+        const get = sshRemote(remote.ssh, remote.url)
+        const state = (await remoteStates(app.pg)).get(remote.name)
+        cursor = { at: state?.cursorAt ?? null, id: state?.cursorId ?? 0 }
+        const report = await pull({
+          get,
+          cursor: async () => cursor,
+          keep: async (notes, to) => {
+            await importNotes(app.pg, remote.name, notes)
+            cursor = to
+            await putRemote(app.pg, { name: remote.name, cursorAt: to.at, cursorId: to.id, error: null, synced: false })
+          },
+          settle: (ids) => settleSpace(app.pg, remote.name, ids),
+        })
+        await putRemote(app.pg, {
+          name: remote.name,
+          cursorAt: cursor.at,
+          cursorId: cursor.id,
+          error: null,
+          synced: true,
+        })
+        if (report.notes > 0 || report.dropped > 0) {
+          // The vectors are read again: copies came, changed or went.
+          vectors = undefined
+          app.log.info({ remote: remote.name, ...report }, "another server's notes were copied")
+          void embedPending()
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err)
+        app.log.warn({ remote: remote.name, reason }, "another server's notes could not be copied")
+        await putRemote(app.pg, {
+          name: remote.name,
+          cursorAt: cursor.at,
+          cursorId: cursor.id,
+          error: reason,
+          synced: false,
+        }).catch(() => undefined)
+      }
+    })().finally(() => copying.delete(remote.name))
+    copying.set(remote.name, next)
+    return next
+  }
+  const copyAll = () => Promise.all(config.remotes.filter((r) => r.name !== LOCAL).map(copy))
+  let syncTimer: NodeJS.Timeout | undefined
+  let syncFirst: NodeJS.Timeout | undefined
+  if (config.remotes.length > 0) {
+    syncTimer = setInterval(() => void copyAll(), config.syncMinutes * 60_000)
+    syncTimer.unref()
+    syncFirst = setTimeout(() => void copyAll(), 10_000)
+    syncFirst.unref()
+  }
+
   app.addHook('onClose', async () => {
     clearInterval(timer)
     clearTimeout(first)
+    clearInterval(syncTimer)
+    clearTimeout(syncFirst)
     await digest.stop()
+    await Promise.all(copying.values())
     await embedding
   })
 
@@ -666,16 +792,25 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
     return found ?? refuse(404, 'NOT_FOUND', `no note ${String(id)}`)
   }
 
+  // A note copied from another server is written there only: a change here would be lost at the next copy.
+  const ownOf = async (id: number): Promise<Note> => {
+    const note = await noteOf(id)
+    if (note.space !== LOCAL)
+      refuse(409, 'COPIED', `note ${String(id)} is a copy of a note of "${note.space}": change it on that server`)
+    return note
+  }
+
   const addTo = async (id: number, entries: number[]): Promise<Note> => {
+    await ownOf(id)
     const { sources } = await sourcesOf(entries)
     if (!(await addSources(app.pg, id, sources))) refuse(404, 'NOT_FOUND', `no note ${String(id)}`)
     return noteOf(id)
   }
 
-  const topicOf = async (slug: string) => {
-    const found = await topic(app.pg, slug)
-    if (found === null) return refuse(404, 'NOT_FOUND', `no topic "${slug}"`)
-    return { topic: found, notes: await listNotes(app.pg, { topic: found.slug }, 200) }
+  const topicOf = async (slug: string, space: string) => {
+    const found = await topic(app.pg, slug, space)
+    if (found === null) return refuse(404, 'NOT_FOUND', `no topic "${slug}" in ${space}`)
+    return { topic: found, notes: await listNotes(app.pg, { topic: found.slug, space }, 200) }
   }
 
   // A digest run as its agent reads it: what to do, and the stretch.
@@ -688,7 +823,7 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
       instructions: instructions(config.language, run.id),
       run,
       summary: state?.summary ?? '',
-      topics: (await topics(app.pg, 300)).map((t) => ({ slug: t.slug, title: t.title })),
+      topics: (await topics(app.pg, { space: LOCAL, limit: 300 })).map((t) => ({ slug: t.slug, title: t.title })),
       entries: entries.map((entry) => ({
         id: entry.id,
         kind: entry.kind,
@@ -745,6 +880,7 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
         querystring: Type.Object(
           {
             topic: Type.Optional(Type.String({ pattern: SLUG })),
+            space: Type.Optional(Type.String({ pattern: SPACE })),
             project: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
             kind: Type.Optional(KindSchema),
             superseded: Type.Boolean({ default: false }),
@@ -800,7 +936,18 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
       if (body.run !== undefined && run === null) refuse(400, 'NO_RUN', `no run ${String(body.run)}`)
       const { sources, project } = await sourcesOf(body.entries)
       const vector = (await embedTexts([wordsOf(body)]))?.[0]
-      const near = vector === undefined ? [] : await nearest(vector, 0.6, 5)
+      // Only this server's own notes are its duplicates: what another server noted is that server's to keep.
+      const alike = vector === undefined ? [] : await nearest(vector, 0.6, 20)
+      const own = new Map(
+        (
+          await notesByIds(
+            app.pg,
+            alike.map((n) => n.id),
+            { space: LOCAL, superseded: true },
+          )
+        ).map((n) => [n.id, n.title]),
+      )
+      const near = alike.filter((n) => own.has(n.id)).slice(0, 5)
       const twin = near.find((n) => n.similarity >= config.duplicateAt && !body.supersedes.includes(n.id))
       if (twin !== undefined && !body.force)
         refuse(
@@ -827,17 +974,8 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
         embeddingModel: vector === undefined ? null : model,
       })
       if (vector !== undefined) vectors?.set(note.id, Float32Array.from(vector))
-      const titles = new Map(
-        (
-          await notesByIds(
-            app.pg,
-            near.map((n) => n.id),
-            { superseded: true },
-          )
-        ).map((n) => [n.id, n.title]),
-      )
       const similar = near.flatMap((n) => {
-        const title = titles.get(n.id)
+        const title = own.get(n.id)
         return title === undefined ? [] : [{ id: n.id, title, similarity: n.similarity }]
       })
       return reply.code(201).send({ note, similar })
@@ -875,6 +1013,7 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
       },
     },
     async (request, reply) => {
+      await ownOf(request.params.id)
       if (!(await deleteNote(app.pg, request.params.id)))
         refuse(404, 'NOT_FOUND', `no note ${String(request.params.id)}`)
       vectors?.delete(request.params.id)
@@ -887,23 +1026,20 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
     '/topics',
     {
       schema: {
-        description: 'The topics the notes are kept under, the latest changed first, each with how many notes it has.',
+        description:
+          "The topics the notes are kept under, the latest changed first, each with how many notes it has: this server's own and those copied from other servers, or one space's.",
         agent: 'read',
+        querystring: Type.Object(
+          { space: Type.Optional(Type.String({ pattern: SPACE })) },
+          { additionalProperties: false },
+        ),
         response: {
           200: Type.Object(
             { topics: Type.Array(TopicSchema) },
             {
               examples: [
                 {
-                  topics: [
-                    {
-                      slug: 'usage-module',
-                      title: 'The usage module',
-                      summary: '',
-                      notes: 9,
-                      updatedAt: '2026-12-12T20:00:00.000Z',
-                    },
-                  ],
+                  topics: [topicExample],
                 },
               ],
             },
@@ -911,7 +1047,7 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
         },
       },
     },
-    async () => ({ topics: await topics(app.pg) }),
+    (request) => topics(app.pg, { space: request.query.space }).then((found) => ({ topics: found })),
   )
 
   // GET /api/memory/topics/:slug
@@ -922,6 +1058,10 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
         description: 'One topic with its notes that hold, the newest first: everything the memory has on a subject.',
         agent: 'read',
         params: Type.Object({ slug: Type.String({ pattern: SLUG }) }, { additionalProperties: false }),
+        querystring: Type.Object(
+          { space: Type.String({ pattern: SPACE, default: LOCAL, description: "The topic's space." }) },
+          { additionalProperties: false },
+        ),
         response: {
           200: Type.Object(
             { topic: TopicSchema, notes: Type.Array(NoteSchema) },
@@ -931,7 +1071,7 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
         },
       },
     },
-    (request) => topicOf(request.params.slug),
+    (request) => topicOf(request.params.slug, request.query.space),
   )
 
   // GET /api/memory/runs/:id
@@ -1035,6 +1175,109 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
     },
   )
 
+  // GET /api/memory/export
+  app.get(
+    '/export',
+    {
+      schema: {
+        description:
+          "This server's own notes changed after a point (a time and the id of the last note taken at it), the oldest change first: what another server asks for to keep a copy of this memory. Copies of other servers' notes are not given.",
+        querystring: Type.Object(
+          {
+            afterAt: Type.Optional(
+              Type.String({ format: 'date-time', description: 'updatedAt of the last note taken.' }),
+            ),
+            afterId: Type.Integer({ minimum: 0, default: 0, description: 'Its id.' }),
+            limit: Type.Integer({ minimum: 1, maximum: 500, default: 100 }),
+          },
+          { additionalProperties: false },
+        ),
+        response: {
+          200: Type.Object(
+            {
+              notes: Type.Array(
+                Type.Object({
+                  id: Type.Integer(),
+                  kind: Type.String(),
+                  title: Type.String(),
+                  text: Type.String(),
+                  topic: Nullable(Type.String()),
+                  topicTitle: Nullable(Type.String()),
+                  project: Nullable(Type.String()),
+                  importance: Type.Integer(),
+                  at: Type.String(),
+                  origin: Type.String(),
+                  supersededBy: Nullable(Type.Integer()),
+                  updatedAt: Type.String({ description: 'To the millisecond: the point to ask after next.' }),
+                  sources: Type.Array(SourceSchema),
+                }),
+              ),
+            },
+            {
+              examples: [
+                {
+                  notes: [
+                    {
+                      id: 12,
+                      kind: 'decision',
+                      title: noteExample.title,
+                      text: noteExample.text,
+                      topic: 'server-self-update',
+                      topicTitle: 'The server updating itself',
+                      project: 'argus',
+                      importance: 3,
+                      at: noteExample.at,
+                      origin: 'digest',
+                      supersededBy: null,
+                      updatedAt: '2026-12-12T20:00:00.000Z',
+                      sources: noteExample.sources,
+                    },
+                  ],
+                },
+              ],
+            },
+          ),
+        },
+      },
+    },
+    (request) =>
+      exportNotes(app.pg, { at: request.query.afterAt ?? null, id: request.query.afterId }, request.query.limit).then(
+        (notes) => ({ notes }),
+      ),
+  )
+
+  // GET /api/memory/export/ids
+  app.get(
+    '/export/ids',
+    {
+      schema: {
+        description:
+          "The ids of every note of this server's own: what a server that keeps a copy checks it against, to drop the copies of notes deleted here.",
+        response: { 200: Type.Object({ ids: Type.Array(Type.Integer()) }, { examples: [{ ids: [1, 2, 5] }] }) },
+      },
+    },
+    () => exportIds(app.pg).then((ids) => ({ ids })),
+  )
+
+  // POST /api/memory/sync
+  app.post(
+    '/sync',
+    {
+      schema: {
+        description:
+          'Copies the notes of the remotes of the settings now, in the background: what changed on each since the last copy. GET /status shows how each went.',
+        body: Type.Object({}, { additionalProperties: false, examples: [{}] }),
+        response: {
+          202: Type.Object({ remotes: Type.Array(Type.String()) }, { examples: [{ remotes: ['work'] }] }),
+        },
+      },
+    },
+    async (_request, reply) => {
+      void copyAll()
+      return reply.code(202).send({ remotes: config.remotes.map((r) => r.name) })
+    },
+  )
+
   // GET /api/memory/status
   app.get(
     '/status',
@@ -1068,6 +1311,16 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
                 ),
                 runs: Type.Array(RunSchema, { description: 'The latest twenty.' }),
               }),
+              spaces: Type.Array(
+                Type.Object({
+                  name: Type.String(),
+                  notes: Type.Integer({ description: 'Its notes kept here that hold.' }),
+                  superseded: Type.Integer(),
+                  syncedAt: Nullable(Type.String({ description: 'When it was last copied whole; null: never.' })),
+                  error: Nullable(Type.String({ description: 'Why the last copy failed; null: it did not.' })),
+                }),
+                { description: "The other servers whose notes are copied here (the settings' remotes)." },
+              ),
               embeddings: Type.Object({
                 configured: Type.Boolean({ description: 'The module has an OpenRouter key.' }),
                 model: Type.String(),
@@ -1095,6 +1348,9 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
                     last: { at: '2026-12-12T22:46:13.587Z', sessions: 4, runs: 12, skipped: null, error: null },
                     runs: [runExample],
                   },
+                  spaces: [
+                    { name: 'work', notes: 14, superseded: 0, syncedAt: '2026-12-13T00:10:00.000Z', error: null },
+                  ],
                   embeddings: {
                     configured: true,
                     model: 'openai/text-embedding-3-small',
@@ -1111,13 +1367,15 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
       },
     },
     async () => {
-      const [count, sessions, states, service, runs, pending] = await Promise.all([
+      const [count, sessions, states, service, runs, pending, perSpace, remotes] = await Promise.all([
         counts(app.pg),
         journal.sessions({ limit: 500 }),
         sessionStates(app.pg),
         agents.serviceAgents(),
         recentRuns(app.pg, 20),
         unembedded(app.pg, model, 1000),
+        spaceCounts(app.pg),
+        remoteStates(app.pg),
       ])
       const own = sessions.filter((s) => !service.has(s.session))
       return {
@@ -1143,6 +1401,13 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
                 },
           runs,
         },
+        spaces: config.remotes.map((remote) => ({
+          name: remote.name,
+          notes: perSpace.get(remote.name)?.notes ?? 0,
+          superseded: perSpace.get(remote.name)?.superseded ?? 0,
+          syncedAt: remotes.get(remote.name)?.syncedAt ?? null,
+          error: remotes.get(remote.name)?.error ?? null,
+        })),
         embeddings: {
           configured: embed !== undefined,
           model,

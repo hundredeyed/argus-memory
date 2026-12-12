@@ -11,7 +11,7 @@ import type { FastifyInstance } from 'fastify'
 
 import { buildServer } from '../../../src/server.ts'
 import { auth, get, needStores, onlyModules, status, testConfig, TOKEN, withStores } from '../../../test/helpers.ts'
-import { addRun } from '../db.ts'
+import { addRun, exportIds, exportNotes, importNotes, settleSpace } from '../db.ts'
 
 let apps: FastifyInstance[] = []
 let servers: http.Server[] = []
@@ -72,6 +72,7 @@ async function start(settings: Record<string, unknown> = {}) {
     session: `memtest-${suffix}`,
     topic: `memtest-${suffix}`,
     role: `memtest-${suffix}`,
+    space: `mt${suffix}`,
   }
   const modulesDir = path.join(import.meta.dirname, '..', '..')
   const app = await buildServer({
@@ -89,7 +90,8 @@ async function start(settings: Record<string, unknown> = {}) {
   })
   apps.push(app)
   cleanup.push(async () => {
-    await app.pg.query('delete from memory.notes where project = $1', [names.project])
+    await app.pg.query('delete from memory.notes where project = $1 or space = $2', [names.project, names.space])
+    await app.pg.query('delete from memory.remotes where name = $1', [names.space])
     await app.pg.query('delete from memory.topics where slug like $1', [`${names.topic}%`])
     await app.pg.query('delete from memory.runs where session = $1', [names.session])
     await app.pg.query('delete from memory.sessions where session = $1', [names.session])
@@ -309,3 +311,107 @@ test('a digest run gives its agent the stretch and what to do, and is marked don
     [['claude', { model: 'haiku' }, names.role]],
   )
 })
+
+test(
+  "another server's notes are kept in a space of their own: found with the local ones, never changed here",
+  needStores,
+  async () => {
+    const { app, names, entries } = await start()
+    const local = (await send(app, 'POST', '/notes', grok(names, entries))).json<{ note: NoteAnswer }>().note
+
+    // What this server exports is its own notes, oldest change first, and their ids.
+    const exported = (await exportNotes(app.pg, { at: null, id: 0 }, 500)).filter((n) => n.project === names.project)
+    assert.deepEqual(
+      exported.map((n) => [n.id, n.topic, n.topicTitle, n.sources.length]),
+      [[local.id, names.topic, 'The usage module', 2]],
+    )
+    const route = (await get(app, '/api/memory/export?afterId=0&limit=500')).json<{
+      notes: { id: number; updatedAt: string }[]
+    }>()
+    const mine = route.notes.find((n) => n.id === local.id)
+    assert.match(mine?.updatedAt ?? '', /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/)
+    assert.ok((await exportIds(app.pg)).includes(local.id))
+    // Asked after that note, it is not given again.
+    const after = await exportNotes(app.pg, { at: mine?.updatedAt ?? null, id: local.id }, 500)
+    assert.ok(!after.some((n) => n.id === local.id))
+
+    // Two notes of another server, the second replacing the first, under a topic slug this server uses too.
+    const theirs = (id: number, title: string, supersededBy: number | null) => ({
+      id,
+      kind: 'fact',
+      title,
+      text: `${title}. The runshield controller needs a restart after a config change.`,
+      topic: names.topic,
+      topicTitle: 'Their usage topic',
+      project: 'runshield',
+      importance: 2,
+      at: '2026-12-12T10:00:00.000Z',
+      origin: 'digest',
+      supersededBy,
+      updatedAt: '2026-12-12T10:00:00.000Z',
+      sources: [{ source: 'journal', ref: '77', session: 'their-session', at: '2026-12-12T10:00:00.000Z' }],
+    })
+    await importNotes(app.pg, names.space, [
+      theirs(7001, 'Runshield restarts by hand', 7002),
+      theirs(7002, 'Runshield restarts itself', null),
+    ])
+    assert.equal(await settleSpace(app.pg, names.space, [7001, 7002]), 0)
+
+    const found = (await get(app, `/api/memory/search?q=runshield%20controller%20restart&space=${names.space}`)).json<{
+      notes: (NoteAnswer & { space: string })[]
+    }>()
+    assert.deepEqual(
+      found.notes.map((n) => [n.space, n.title, n.sources[0]?.session]),
+      [[names.space, 'Runshield restarts itself', 'their-session']],
+      'the replaced copy is left out, as it is there',
+    )
+    // Without a space every space is searched; with local, only this server's own.
+    const all = (await get(app, '/api/memory/search?q=runshield%20controller%20restart&limit=50')).json<{
+      notes: { id: number }[]
+    }>()
+    const copied = found.notes[0]
+    assert.ok(copied !== undefined && all.notes.some((n) => n.id === copied.id))
+    const own = (await get(app, '/api/memory/search?q=runshield%20controller%20restart&space=local&limit=50')).json<{
+      notes: { id: number }[]
+    }>()
+    assert.ok(!own.notes.some((n) => n.id === copied.id))
+
+    // The same slug is two topics, one per space.
+    const topics = (await get(app, '/api/memory/topics')).json<{
+      topics: { space: string; slug: string; title: string; notes: number }[]
+    }>()
+    assert.deepEqual(
+      topics.topics
+        .filter((t) => t.slug === names.topic)
+        .map((t) => [t.space, t.title, t.notes])
+        .toSorted((a, b) => String(a[0]).localeCompare(String(b[0]))),
+      [
+        ['local', 'The usage module', 1],
+        [names.space, 'Their usage topic', 1],
+      ].toSorted((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    )
+    const page = (await get(app, `/api/memory/topics/${names.topic}?space=${names.space}`)).json<{
+      notes: { id: number }[]
+    }>()
+    assert.deepEqual(
+      page.notes.map((n) => n.id),
+      [copied.id],
+    )
+
+    // A copy is the other server's to change.
+    assert.equal((await send(app, 'DELETE', `/notes/${String(copied.id)}`)).statusCode, 409)
+    const more = await send(app, 'POST', `/notes/${String(copied.id)}/sources`, { entries })
+    assert.equal(more.json<{ code: string }>().code, 'MEMORY_COPIED')
+
+    // Changed there: replaced here by its id. Deleted there: gone here, and what it had replaced holds again.
+    await importNotes(app.pg, names.space, [{ ...theirs(7001, 'Runshield restarts by hand', null), importance: 3 }])
+    assert.equal(await settleSpace(app.pg, names.space, [7001]), 1)
+    const left = (await get(app, `/api/memory/notes?space=${names.space}`)).json<{
+      notes: { title: string; importance: number; supersededBy: number | null }[]
+    }>()
+    assert.deepEqual(
+      left.notes.map((n) => [n.title, n.importance, n.supersededBy]),
+      [['Runshield restarts by hand', 3, null]],
+    )
+  },
+)

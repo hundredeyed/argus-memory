@@ -428,6 +428,9 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
     name: config.role,
     description: "Goes through the journal while nobody watches and files what matters into the memory's notes.",
     kind: 'claude',
+    // A mode that asks before a tool: the worker of agents then refuses what is not Argus's. A server may give the
+    // kind a mode of its own that asks nothing.
+    mode: 'default',
     options: { model: 'haiku' },
     profile: config.role,
     instructions:

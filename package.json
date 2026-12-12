@@ -1,6 +1,6 @@
 {
   "name": "argus-memory",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "The memory of what was discussed with agents: notes digested from the journal by an agent of the subscription, by topic, each with its sources, found by meaning and by words.",
   "repository": {
@@ -22,7 +22,7 @@
     "needs": {
       "modules": {
         "journal": "^0.2.2",
-        "agents": "^0.3.2"
+        "agents": "^0.3.3"
       },
       "stores": [
         "postgres"

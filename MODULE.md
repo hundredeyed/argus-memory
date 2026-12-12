@@ -36,7 +36,7 @@ fact, and nothing would say which of two things said a month apart still holds.
   entry longer than a third of `chunkChars` is cut in the middle). Each stretch is a **run**: `{ id, session, fromEntry, toEntry, entries, state, agent, summary, error, notes }`, `state`
   being `running`, `done` or `failed`.
 - **The digesting agent**: an agent started in the role `role` of the `agents` module (by default the role
-  `dreaming`: kind `claude`, model `haiku`, a profile of the same name with `write` on `memory`; the module
+  `dreaming`: kind `claude`, mode `default`, model `haiku`, a profile of the same name with `write` on `memory`; the module
   makes both when they are not there and never changes them after). It is prompted `Digest run <id>.`, reads the run
   with its tools (`GET /runs/:id`: the instructions, the stretch, the conversation's summary so far, the topics there
   are), looks for a note that already says each thing (`GET /search`), writes notes (`POST /notes`,

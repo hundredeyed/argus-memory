@@ -41,9 +41,10 @@ fact, and nothing would say which of two things said a month apart still holds.
   with its tools (`GET /runs/:id`: the instructions, the stretch, the conversation's summary so far, the topics there
   are), looks for a note that already says each thing (`GET /search`), writes notes (`POST /notes`,
   `POST /notes/:id/sources`), and marks the run done with the conversation's summary so far
-  (`POST /runs/:id/done`). A turn that ends without that fails the run. One agent, named `dreaming-<six hex digits>`,
-  goes through everything a pass has to digest, one run after another, and is ended when the pass is over; after six
-  runs a new one takes over, since each stretch stays in the agent's context.
+  (`POST /runs/:id/done`). A turn that ends without that fails the run. One agent, named `Dreaming`, goes through
+  everything a pass has to digest, one run after another, and is ended when the pass is over: there is one such
+  session at a time, and none between passes. (Past twenty runs in one pass, which takes a `runsPerHour` raised
+  that far, a new agent takes over.)
 - **Cursor**: how far a session is digested: the id of its last digested entry. It moves only when a run is done, so
   a failed run is given again at the next pass. After three failed runs in a row a session is left alone until it has
   new entries or is asked for by name (`POST /digest` with `session`).

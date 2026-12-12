@@ -45,6 +45,7 @@ export interface DigestDeps {
   entriesAfter(session: string, after: number): Promise<JournalEntry[]>
   /** The ids of the agents the server started itself: their conversations are not digested. */
   serviceAgents(): Promise<Set<string>>
+  /** Starts the pass's agent. */
   start(): Promise<DigestWorker>
   states(): Promise<Map<string, DigestState>>
   putState(state: DigestState): Promise<void>
@@ -75,7 +76,8 @@ export interface DigestOptions {
   entryChars: number
   // The most stretches given to agents an hour: what keeps the digester from spending the subscription.
   runsPerHour: number
-  // The most stretches one agent is given in a pass before a new one takes over: its context fills.
+  // The most stretches one agent is given in a pass before a new one takes over: a guard for its context, set
+  // above what a pass gives it.
   runsPerAgent: number
   // After this many failed runs in a row a session is left alone until it has new entries (or is asked for by name).
   maxAttempts: number

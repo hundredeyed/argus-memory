@@ -40,6 +40,12 @@ import { cosine, embedder, embeddingName } from './embed.ts'
 import type { Embedder } from './embed.ts'
 import { rank } from './rank.ts'
 
+// What the digesting agent is called: one at a time, the server dreaming over its day.
+const AGENT_NAME = 'Dreaming'
+// One agent does a whole pass. This many stretches in one context is past what a pass gives it unless runsPerHour
+// was raised far: then a new agent takes over.
+const RUNS_PER_AGENT = 20
+
 const SLUG = '^[a-z0-9][a-z0-9-]{0,63}$'
 
 export const settings = Type.Object(
@@ -54,7 +60,7 @@ export const settings = Type.Object(
       pattern: '^[a-z][a-z0-9_-]{0,63}$',
       default: 'dreaming',
       description:
-        'The role of the agents module the digesting agent is started in; the agent is named after it. The module makes it (kind claude, model haiku, a profile of the same name with write on memory) when it is not there; change its kind, model or instructions there (PUT /api/agents/roles/<name>).',
+        'The role of the agents module the digesting agent is started in (the agent itself is named Dreaming). The module makes it (kind claude, model haiku, a profile of the same name with write on memory) when it is not there; change its kind, model or instructions there (PUT /api/agents/roles/<name>).',
       examples: ['dreaming'],
     }),
     digestMinutes: Type.Integer({
@@ -571,7 +577,7 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
         })),
       entriesAfter,
       serviceAgents: async () => new Set((await agents.serviceAgents()).keys()),
-      start: () => agents.start(config.role),
+      start: () => agents.start(config.role, { name: AGENT_NAME }),
       states: () => sessionStates(app.pg),
       putState: (state) => putSession(app.pg, state),
       addRun: (run) => addRun(app.pg, run),
@@ -594,7 +600,7 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
       chunkChars: config.chunkChars,
       entryChars: ENTRY_CHARS,
       runsPerHour: config.runsPerHour,
-      runsPerAgent: 6,
+      runsPerAgent: RUNS_PER_AGENT,
       maxAttempts: 3,
       turnTimeoutMs: 10 * 60_000,
     },

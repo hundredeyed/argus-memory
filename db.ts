@@ -502,11 +502,12 @@ export async function endRun(
   return (rowCount ?? 0) > 0
 }
 
-/** Runs left running by a server that stopped: nobody waits for them any more. */
+/** Runs left running by a server that stopped: nobody waits for them any more. Only those older than any turn may
+ * last: another server on the same database (a test's, say) may be in the middle of a younger one. */
 export async function failStaleRuns(pg: Pg): Promise<void> {
   await pg.query(
     `update memory.runs set state = 'failed', error = 'the server stopped while it ran', ended_at = now()
-     where state = 'running'`,
+     where state = 'running' and started_at < now() - interval '30 minutes'`,
   )
 }
 

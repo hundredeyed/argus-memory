@@ -1,0 +1,6 @@
+{
+  // Type-checked against the core it is installed in: modules/memory of hundredeyed/argus. The journal and agents
+  // modules, which it needs, are installed beside it: their index.ts declare app.modules.journal and .agents.
+  "extends": "../../tsconfig.json",
+  "include": [".", "../journal/index.ts", "../agents/index.ts", "../terminals/index.ts"]
+}

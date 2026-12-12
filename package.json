@@ -1,0 +1,32 @@
+{
+  "name": "argus-memory",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The memory of what was discussed with agents: notes digested from the journal by an agent of the subscription, by topic, each with its sources, found by meaning and by words.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hundredeyed/argus-memory"
+  },
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 \"test/**/*.test.ts\"",
+    "check": "../../node_modules/.bin/tsc --noEmit -p .",
+    "lint": "../../node_modules/.bin/oxlint --deny-warnings --tsconfig tsconfig.json .",
+    "fmt": "../../node_modules/.bin/oxfmt -c ../../.oxfmtrc.json .",
+    "verify": "npm run fmt -- --check && npm run lint && npm run check"
+  },
+  "argus": {
+    "name": "memory",
+    "core": "^0.2.1",
+    "updated": "2026-12-12",
+    "needs": {
+      "modules": {
+        "journal": "^0.2.2",
+        "agents": "^0.3.0"
+      },
+      "stores": [
+        "postgres"
+      ]
+    }
+  }
+}

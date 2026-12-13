@@ -82,7 +82,7 @@ async function start(settings: Record<string, unknown> = {}) {
       modules: onlyModules(modulesDir, {
         terminals: {},
         journal: {},
-        agents: { mcpPort: 0 },
+        agents: { mcpPort: 0, tend: false },
         memory: { digest: false, role: names.role, openrouterApiKey: '', ...settings },
       }),
     }),

@@ -63,7 +63,9 @@ fact, and nothing would say which of two things said a month apart still holds.
   a failed run is given again at the next pass. After three failed runs in a row a session is left alone until it has
   new entries or is asked for by name (`POST /digest` with `session`).
 - **Limits on the digest**: at most `runsPerHour` runs are started in any hour, a pass that runs is never doubled,
-  and the conversations of agents started in roles (the digesting agents' own) are never digested.
+  and the conversations of agents started in roles (the digesting agents' own) are never digested. Nor are they
+  history: the module has the journal ignore every such agent (0.2.1), so the journal's sessions hold only what
+  people asked of agents; what a dreaming agent did is in the runs (`GET /status`) and in the audit of `agents`.
 - **Search**: `GET /search?q=...` merges two lists by rank: the notes nearest the query by meaning (cosine of
   embeddings, at least `minSimilarity`) and the notes sharing a word with it (Postgres full text, Russian and English
   stems, any word matching). A note's importance, its project (`prefer`) and its age then move it a little. Each

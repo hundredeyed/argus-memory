@@ -415,3 +415,36 @@ test(
     )
   },
 )
+
+const sessionsOf = async (app: FastifyInstance) =>
+  (await get(app, '/api/journal/sessions?limit=500')).json<{ sessions: { session: string }[] }>().sessions
+
+test("the conversations of the server's own agents leave the journal when the module starts", needStores, async () => {
+  const first = await start()
+  const worker = `w${first.names.session}`
+  cleanup.push(async () => {
+    const [open] = apps
+    if (open === undefined) return
+    await open.pg.query('delete from agents.service where agent = $1', [worker])
+    await open.pg.query('delete from journal.ignored where session = $1', [worker])
+    await open.pg.query("delete from journal.entries where meta->>'session' = $1", [worker])
+  })
+  // An agent started in a role, with a turn the journal recorded before anyone told it not to.
+  await first.app.pg.query('insert into agents.service (agent, role) values ($1, $2)', [worker, first.names.role])
+  const said = await first.app.inject({
+    method: 'POST',
+    url: '/api/journal/prompts',
+    headers: auth,
+    payload: { content: 'Digest run 1.', project: first.names.project, meta: { session: worker, via: 'agent' } },
+  })
+  assert.equal(said.statusCode, 201, said.body)
+  assert.ok((await sessionsOf(first.app)).some((s) => s.session === worker))
+
+  const again = await start()
+  const sessions = await sessionsOf(again.app)
+  assert.ok(!sessions.some((s) => s.session === worker), "the agent's conversation is gone")
+  assert.ok(
+    sessions.some((s) => s.session === first.names.session),
+    "a person's conversation stays",
+  )
+})

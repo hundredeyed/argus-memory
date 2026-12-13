@@ -500,6 +500,10 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
     modules: { memory: 'write' },
   })
 
+  // The conversations of the agents the server started itself are not history: nobody talks to them, and what they
+  // did is in the runs and in the audit of agents. Those the journal recorded before it could be told are deleted.
+  for (const id of (await agents.serviceAgents()).keys()) await journal.ignore(id)
+
   // Embeddings: with a key, else notes are found by their words only.
   const apiKey = config.openrouterApiKey !== '' ? config.openrouterApiKey : (process.env.OPENROUTER_API_KEY ?? '')
   const model = embeddingName(config.embeddingModel, config.embeddingDimensions)
@@ -643,7 +647,12 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
         })),
       entriesAfter,
       serviceAgents: async () => new Set((await agents.serviceAgents()).keys()),
-      start: () => agents.start(config.role, { name: AGENT_NAME }),
+      start: async () => {
+        const worker = await agents.start(config.role, { name: AGENT_NAME })
+        // Before its first turn ends, which is when the journal would record it.
+        await journal.ignore(worker.id)
+        return worker
+      },
       states: () => sessionStates(app.pg),
       putState: (state) => putSession(app.pg, state),
       addRun: (run) => addRun(app.pg, run),

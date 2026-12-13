@@ -1,7 +1,7 @@
 # argus-memory
 
 The `memory` module of [Argus](https://github.com/hundredeyed/argus), a tiny server for AI, built like vim. Version
-0.2.0; it works with Argus ^0.2.1, needs Postgres and the modules `journal` ^0.2.2 and `agents` ^0.3.3.
+0.2.1; it works with Argus ^0.2.1, needs Postgres and the modules `journal` ^0.2.3 and `agents` ^0.3.3.
 
 The memory of what was discussed with agents. The journal keeps every prompt and answer; this module keeps what they
 come to: notes that stand alone (a decision, a fact, how something is done, a problem and its fix, a preference, a

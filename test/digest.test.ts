@@ -33,6 +33,8 @@ function setup(journal: Record<string, JournalEntry[]>, sessions: JournalSession
   const prompts: { agent: string; text: string }[] = []
   let started = 0
   let ended = 0
+  let answer = { stopReason: 'end_turn', text: 'ok' }
+  let refuseStart: Error | undefined
   let earlier = 0
   // What the agent does with a run: by default it marks it done, as a digesting agent does through the routes.
   let behave: (run: number) => Promise<void> = async (run) => {
@@ -44,6 +46,7 @@ function setup(journal: Record<string, JournalEntry[]>, sessions: JournalSession
     entriesAfter: async (session, after) => (journal[session] ?? []).filter((e) => e.id > after),
     serviceAgents: async () => new Set(['service-1']),
     start: async () => {
+      if (refuseStart !== undefined) throw refuseStart
       started += 1
       const id = `agent-${String(started)}`
       return {
@@ -51,7 +54,7 @@ function setup(journal: Record<string, JournalEntry[]>, sessions: JournalSession
         prompt: async (text) => {
           prompts.push({ agent: id, text })
           await behave(Number(/run (\d+)/.exec(text)?.[1]))
-          return { stopReason: 'end_turn', text: 'ok' }
+          return answer
         },
         end: async () => {
           ended += 1
@@ -88,6 +91,12 @@ function setup(journal: Record<string, JournalEntry[]>, sessions: JournalSession
     earlier: (n: number) => {
       earlier = n
     },
+    answer: (next: { stopReason: string; text: string }) => {
+      answer = next
+    },
+    refuseStart: (err: Error | undefined) => {
+      refuseStart = err
+    },
   }
 }
 
@@ -119,7 +128,7 @@ test('a session is digested in stretches, oldest sessions first, and its cursor 
     ],
   )
   const report = await s.digest.run()
-  assert.deepEqual(report, { sessions: 2, runs: 3, skipped: null })
+  assert.deepEqual(report, { sessions: 2, runs: 3, skipped: null, blocked: null })
   assert.deepEqual(
     s.runs.map((r) => [r.session, r.fromEntry, r.toEntry]),
     [
@@ -147,7 +156,7 @@ test('a session is digested in stretches, oldest sessions first, and its cursor 
   )
   assert.deepEqual(s.counts(), { started: 2, ended: 2 })
   // Nothing new: the next pass takes nothing.
-  assert.deepEqual(await s.digest.run(), { sessions: 0, runs: 0, skipped: null })
+  assert.deepEqual(await s.digest.run(), { sessions: 0, runs: 0, skipped: null, blocked: null })
 })
 
 test('left alone: a session still going, the conversation of a service agent, and anything past the hourly limit', async () => {
@@ -156,15 +165,20 @@ test('left alone: a session still going, the conversation of a service agent, an
     { session: 'service-1', project: null, updatedAt: OLD },
     { session: 'old', project: null, updatedAt: OLD },
   ])
-  assert.deepEqual(await s.digest.run(), { sessions: 1, runs: 1, skipped: null })
+  assert.deepEqual(await s.digest.run(), { sessions: 1, runs: 1, skipped: null, blocked: null })
   assert.deepEqual(
     s.runs.map((r) => r.session),
     ['old'],
   )
   // Asked for by name, a session is taken whatever its age.
-  assert.deepEqual(await s.digest.run('live'), { sessions: 1, runs: 1, skipped: null })
+  assert.deepEqual(await s.digest.run('live'), { sessions: 1, runs: 1, skipped: null, blocked: null })
   s.earlier(10)
-  assert.deepEqual(await s.digest.run('live'), { sessions: 0, runs: 0, skipped: 'the hourly limit of runs is reached' })
+  assert.deepEqual(await s.digest.run('live'), {
+    sessions: 0,
+    runs: 0,
+    skipped: 'the hourly limit of runs is reached',
+    blocked: null,
+  })
 })
 
 test('a run the agent does not mark done fails: the cursor stays, and after maxAttempts the session waits for new entries', async () => {
@@ -178,7 +192,7 @@ test('a run the agent does not mark done fails: the cursor stays, and after maxA
   await s.digest.run()
   // Twice failed: seen as it is now, so that it is not tried at every pass.
   assert.deepEqual([s.states.get('a')?.attempts, s.states.get('a')?.seen], [0, OLD])
-  assert.deepEqual(await s.digest.run(), { sessions: 0, runs: 0, skipped: null })
+  assert.deepEqual(await s.digest.run(), { sessions: 0, runs: 0, skipped: null, blocked: null })
   assert.equal(s.runs.length, 2)
   // A prompt that rejects (a turn that took too long) fails the run the same way.
   sessions[0] = { session: 'a', project: null, updatedAt: '2026-12-12T11:00:00.000Z' }
@@ -188,4 +202,42 @@ test('a run the agent does not mark done fails: the cursor stays, and after maxA
   await s.digest.run()
   assert.equal(s.runs[2]?.error, 'the turn took longer than 600 s')
   assert.deepEqual(s.counts(), { started: 3, ended: 3 })
+})
+
+test('an agent that cannot work ends the pass at once, and no session is counted a failure', async () => {
+  const s = setup({ a: [entry(1, 'one')], b: [entry(2, 'two')] }, [
+    { session: 'a', project: null, updatedAt: OLD },
+    { session: 'b', project: null, updatedAt: OLD },
+  ])
+  // Its login ran out: the turn ends in an error, in the agent's words, and the run is not marked done.
+  s.behave(async () => undefined)
+  s.answer({ stopReason: 'error', text: 'Failed to authenticate: this login reached its time limit.' })
+  const report = await s.digest.run()
+  assert.deepEqual(report, {
+    sessions: 0,
+    runs: 0,
+    skipped: null,
+    blocked: 'Failed to authenticate: this login reached its time limit.',
+  })
+  assert.deepEqual(
+    s.runs.map((r) => [r.session, r.state, r.error]),
+    [['a', 'failed', 'Failed to authenticate: this login reached its time limit.']],
+    'the second session was not tried',
+  )
+  assert.equal(s.states.size, 0, 'no session holds a failure')
+  assert.deepEqual(s.counts(), { started: 1, ended: 1 })
+
+  // An agent that cannot be started blocks the pass the same way.
+  s.refuseStart(new Error('no such kind'))
+  assert.equal((await s.digest.run()).blocked, 'the agent could not be started: no such kind')
+
+  // Once it works again the same sessions are digested, as if nothing had been.
+  s.refuseStart(undefined)
+  s.answer({ stopReason: 'end_turn', text: 'ok' })
+  s.behave(async (run) => {
+    const found = s.runs.find((r) => r.id === run)
+    if (found !== undefined) Object.assign(found, { state: 'done', summary: 'done' })
+  })
+  assert.deepEqual(await s.digest.run(), { sessions: 2, runs: 2, skipped: null, blocked: null })
+  assert.deepEqual([s.states.get('a')?.cursor, s.states.get('b')?.cursor], [1, 2])
 })

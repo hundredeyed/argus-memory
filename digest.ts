@@ -108,6 +108,10 @@ export function stretch(entries: JournalEntry[], options: { chunkChars: number; 
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
+/** The agent itself cannot work now (its login ran out, its limit is reached, it cannot be started): no session is
+ * at fault, and trying the next one would fail the same way. */
+class Blocked extends Error {}
+
 export function digester(deps: DigestDeps, options: DigestOptions) {
   const now = deps.now ?? Date.now
   let running: Promise<DigestReport> | undefined
@@ -140,7 +144,11 @@ export function digester(deps: DigestDeps, options: DigestOptions) {
       if (first === undefined || last === undefined) break
       if (worker === undefined || given >= options.runsPerAgent) {
         await endWorker()
-        worker = await deps.start()
+        try {
+          worker = await deps.start()
+        } catch (err) {
+          throw new Blocked(`the agent could not be started: ${messageOf(err)}`, { cause: err })
+        }
       }
       const run = await deps.addRun({
         session: session.session,
@@ -156,6 +164,13 @@ export function digester(deps: DigestDeps, options: DigestOptions) {
       try {
         const turn = await worker.prompt(`Digest run ${String(run.id)}.`, { timeoutMs: options.turnTimeoutMs })
         const after = await deps.getRun(run.id)
+        // A turn that ends in an error is the agent's own failure, in its own words (its login ran out, the
+        // subscription's limit is reached, the provider is down), not something about this stretch.
+        if (after?.state !== 'done' && turn.stopReason === 'error') {
+          const reason = turn.text === '' ? 'the agent ended its turn with an error' : cut(turn.text, 500)
+          await deps.failRun(run.id, reason)
+          throw new Blocked(reason)
+        }
         if (after?.state !== 'done')
           failure = `the agent ended its turn (${turn.stopReason}) without marking the run done${
             turn.text === '' ? '' : `: ${cut(turn.text, 300)}`
@@ -163,6 +178,7 @@ export function digester(deps: DigestDeps, options: DigestOptions) {
         else
           current = { ...current, cursor: last.id, summary: after.summary ?? current.summary, attempts: 0, error: null }
       } catch (err) {
+        if (err instanceof Blocked) throw err
         failure = messageOf(err)
       }
       if (failure !== undefined) {
@@ -193,7 +209,7 @@ export function digester(deps: DigestDeps, options: DigestOptions) {
   }
 
   async function pass(only?: string): Promise<DigestReport> {
-    const report: DigestReport = { sessions: 0, runs: 0, skipped: null }
+    const report: DigestReport = { sessions: 0, runs: 0, skipped: null, blocked: null }
     const used = await deps.runsSince(new Date(now() - HOUR_MS).toISOString())
     let left = options.runsPerHour - used
     if (left <= 0) return { ...report, skipped: 'the hourly limit of runs is reached' }
@@ -221,6 +237,11 @@ export function digester(deps: DigestDeps, options: DigestOptions) {
         report.runs += runs
         report.sessions += 1
       }
+    } catch (err) {
+      if (!(err instanceof Blocked)) throw err
+      // The pass ends here; the sessions keep their place and their count of failures, and the next pass tries again.
+      report.blocked = err.message
+      deps.log.warn({ reason: err.message }, 'the digesting agent cannot work; the pass is put off')
     } finally {
       await endWorker()
     }
@@ -249,6 +270,8 @@ export interface DigestReport {
   sessions: number
   runs: number
   skipped: string | null
+  // Why the pass ended early with the agent unable to work; null: it was able.
+  blocked: string | null
 }
 
 export type Digester = ReturnType<typeof digester>

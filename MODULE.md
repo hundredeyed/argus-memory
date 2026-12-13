@@ -181,7 +181,8 @@ The first answers 202 `{ "started": true }`. The second:
     "sessions": 36,
     "waiting": 20,
     "failed": [],
-    "last": { "at": "2026-12-12T22:46:13.587Z", "sessions": 4, "runs": 12, "skipped": null, "error": null },
+    "blocked": null,
+    "last": { "at": "2026-12-12T22:46:13.587Z", "sessions": 4, "runs": 12, "skipped": null, "blocked": null, "error": null },
     "runs": [
       {
         "id": 17, "session": "a1b2c3d4", "project": "argus", "fromEntry": 2790, "toEntry": 2811, "entries": 14,
@@ -287,9 +288,15 @@ The journal is not copied: a note names entries by id. The vectors are also held
 ## Failure modes
 
 - Postgres is not enabled, or `journal` or `agents` is not running: the module does not start.
-- The digesting agent cannot be started (no such kind, herdr-core away, the subscription's limit reached), takes
-  longer than ten minutes for a stretch, or ends its turn without marking the run done: the run is `failed` with the
-  reason, the session's cursor stays, and it is tried again at the next pass, three times in a row at most.
+- The digesting agent takes longer than ten minutes for a stretch, or ends its turn without marking the run done:
+  the run is `failed` with the reason, the session's cursor stays, and it is tried again at the next pass, three
+  times in a row at most.
+- The digesting agent itself cannot work (0.2.2): it cannot be started (no such kind, herdr-core away), or its turn
+  ends in an error of its own (its login ran out, the subscription's limit is reached, its provider is down). The
+  pass ends at once, the one run it tried is `failed` with the agent's words, and no session is counted a failure:
+  trying the next session would fail the same way. `GET /status` says so in `digest.blocked` (`since`, `reason`),
+  each next pass tries again, and the first that works clears it. Nothing here can log the agent in again: the
+  reason says what the agent asks for (`claude auth login`, say), on the server's machine.
 - The server stops during a run: the run is marked `failed` at the next start and its stretch is given again. Notes
   the agent wrote before the stop stay; the duplicate check keeps most from being written twice (with embeddings).
 - The embeddings service is away or refuses: a search answers by words (`mode: "words"`), a note is written without a

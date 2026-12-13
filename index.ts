@@ -682,11 +682,17 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
   )
 
   let last: { at: string; report: DigestReport | null; error: string | null } | undefined
+  // Since when the agent has not been able to work, and why in its own words; undefined while it is.
+  let blocked: { since: string; reason: string } | undefined
   const pass = (only?: string): Promise<DigestReport> =>
     digest
       .run(only)
       .then((report) => {
-        last = { at: new Date().toISOString(), report, error: null }
+        const at = new Date().toISOString()
+        last = { at, report, error: null }
+        // A pass the hourly limit put off tried nothing: it says nothing of the agent.
+        if (report.blocked !== null) blocked = { since: blocked?.since ?? at, reason: report.blocked }
+        else if (report.skipped === null) blocked = undefined
         return report
       })
       .catch((err: unknown) => {
@@ -1309,12 +1315,25 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
                 }),
                 waiting: Type.Integer({ description: 'Sessions with entries not digested yet.' }),
                 failed: Type.Array(Type.Object({ session: Type.String(), error: Type.String() })),
+                blocked: Nullable(
+                  Type.Object(
+                    {
+                      since: Type.String(),
+                      reason: Type.String({ description: "The agent's own words, or why it could not be started." }),
+                    },
+                    {
+                      description:
+                        "The digesting agent cannot work (its login ran out, the subscription's limit is reached, it cannot be started): passes end at once and count against no session, and each next one tries again. null: it can.",
+                    },
+                  ),
+                ),
                 last: Nullable(
                   Type.Object({
                     at: Type.String(),
                     sessions: Nullable(Type.Integer()),
                     runs: Nullable(Type.Integer()),
                     skipped: Nullable(Type.String()),
+                    blocked: Nullable(Type.String()),
                     error: Nullable(Type.String()),
                   }),
                 ),
@@ -1354,7 +1373,15 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
                     sessions: 36,
                     waiting: 0,
                     failed: [],
-                    last: { at: '2026-12-12T22:46:13.587Z', sessions: 4, runs: 12, skipped: null, error: null },
+                    blocked: null,
+                    last: {
+                      at: '2026-12-12T22:46:13.587Z',
+                      sessions: 4,
+                      runs: 12,
+                      skipped: null,
+                      blocked: null,
+                      error: null,
+                    },
                     runs: [runExample],
                   },
                   spaces: [
@@ -1398,6 +1425,7 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
           failed: [...states.values()].flatMap((s) =>
             s.error === null ? [] : [{ session: s.session, error: s.error }],
           ),
+          blocked: blocked ?? null,
           last:
             last === undefined
               ? null
@@ -1406,6 +1434,7 @@ const memory: ArgusModule<MemoryApi, Settings> = async (app, config) => {
                   sessions: last.report?.sessions ?? null,
                   runs: last.report?.runs ?? null,
                   skipped: last.report?.skipped ?? null,
+                  blocked: last.report?.blocked ?? null,
                   error: last.error,
                 },
           runs,
